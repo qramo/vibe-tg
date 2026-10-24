@@ -4,7 +4,7 @@ import { checkProgram, applyProgram, selectView, translateProgram, currentLangua
 import { WEBLLM_URL } from './webllm.js';
 import { findPenUpProblem } from './pencheck.js';
 import { renderSnapshot } from './snapshot.js';
-import { PROVIDERS, THINKING_LABELS, ProviderError, createClient, describeError, toOpenAiMessages, toAnthropicContent, readEvents, apiRoot, claudeThinking } from './providers.js';
+import { PROVIDERS, THINKING_LABELS, ProviderError, createClient, ollamaContextLength, describeError, toOpenAiMessages, toAnthropicContent, readEvents, apiRoot, claudeThinking } from './providers.js';
 import { runSnapshotTests } from '../test/snapshottests.js';
 import { runPenCheckTests } from '../test/penchecktests.js';
 import { runProviderTests } from '../test/providertests.js';
@@ -488,7 +488,14 @@ async function testConnection() {
     });
     if (id !== dialogProvider) return;
     const reply = visibleText(text).replace(/\s+/g, ' ').slice(0, 40);
-    setTestResult(reply ? `つながりました（返事：${reply}）` : 'つながりました（返事は空でした。最大出力トークン数を増やすと直ることがあります）', 'ok');
+    let result = reply ? `つながりました（返事：${reply}）` : 'つながりました（返事は空でした。最大出力トークン数を増やすと直ることがあります）';
+    // The test just loaded the model, so Ollama can now tell how long a context it gave it.
+    const serverContext = id === 'local' ? await ollamaContextLength(draft[id].baseUrl || PROVIDERS.local.defaultBaseUrl, draft[id].model) : null;
+    if (serverContext && id === dialogProvider) {
+      $('setting-context').value = serverContext;
+      result += `。サーバーの文脈の長さ ${formatNumber(serverContext)} を「文脈の長さ」に入れました`;
+    }
+    setTestResult(result, 'ok');
   } catch (error) {
     if (id === dialogProvider) setTestResult(describeError(error, id), 'error');
   }
@@ -893,7 +900,14 @@ async function generate(messages, bubble, attempt) {
   const { text, usage, truncated } = result;
   // Retrying would hit the same limit, so stop and say which setting to change.
   if (truncated && (text.match(/```/g)?.length ?? 0) < 2) {
-    throw new Error('考えている途中で最大出力トークン数に達し、プログラムまで届きませんでした。⚙設定で最大出力トークン数を増やすか、考える量を減らしてください。');
+    // Stopping short of the output limit means the server's context ran out first; a larger output limit cannot help then.
+    if (usage && usage.output < outputLimit() * 0.98) {
+      const server = settings.provider === 'local'
+        ? 'サーバー側で文脈を長くするか（Ollama なら OLLAMA_CONTEXT_LENGTH=16384 などを付けて起動し、⚙設定の「文脈の長さ」も合わせる）、'
+        : '';
+      throw new Error(`考えている途中で、サーバーの文脈の長さ（入力 ${formatNumber(usage.input)} ＋ 出力 ${formatNumber(usage.output)} トークン）に達して止まりました。最大出力トークン数を増やしても直りません。${server}考える量を none にしてください。`);
+    }
+    throw new Error(`考えている途中で最大出力トークン数（${formatNumber(outputLimit())}）に達し、プログラムまで届きませんでした。⚙設定で最大出力トークン数を増やすか、考える量を減らしてください。`);
   }
   if (usage) {
     lastUsage = usage;

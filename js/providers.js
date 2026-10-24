@@ -32,7 +32,7 @@ export const PROVIDERS = {
     thinkingLevels: OPENAI_THINKING,
     // Ollama's Qwen3 otherwise spends the whole output limit thinking and answers nothing.
     defaultThinking: 'none',
-    thinkingNote: 'Ollama は reasoning_effort で考える量を切り替えます。Qwen3 などは none 以外だと「考える／考えない」の2段階で、gpt-oss は none を無視して考えます。',
+    thinkingNote: 'Ollama の Qwen3 系は「考える／考えない」の2段階だけで、low・medium・high に差はありません（家の絵で 4,600〜7,300 トークン考えました）。考えさせるなら、サーバーの文脈を 16384 以上にして、最大出力も 10000 以上にしてください。gpt-oss は none を無視して考えます。',
     modelPlaceholder: '例：qwen3:8b',
     help: 'Ollama は http://localhost:11434/v1、LM Studio は http://localhost:1234/v1 です。このページを GitHub Pages で開いているときは、サーバー側でこのサイトからのアクセス（CORS）を許可してください。Ollama は OLLAMA_ORIGINS=https://qramo.github.io を付けて起動します。文脈の長さはサーバーの設定（Ollama は OLLAMA_CONTEXT_LENGTH、LM Studio はモデルの Context Length）と同じ値にしてください。超えると、サーバーが指示文を黙って切り捨てることがあります。API キーは普通は空欄で構いません。'
   },
@@ -163,6 +163,21 @@ export async function readEvents(body, onData) {
 /** The API root without a trailing slash; an address typed without a scheme (localhost:11434/v1) gets http://. */
 export function apiRoot(url) {
   return (/^https?:\/\//i.test(url) ? url : `http://${url}`).replace(/\/+$/, '');
+}
+
+/**
+ * The context length an Ollama server gave the model, read from /api/ps while the model is loaded; null for other
+ * servers or when it is not loaded. The OpenAI-compatible API cannot set it, so the page can only follow the server.
+ */
+export async function ollamaContextLength(baseUrl, model) {
+  try {
+    const response = await fetch(`${apiRoot(baseUrl).replace(/\/v1$/, '')}/api/ps`);
+    if (!response.ok) return null;
+    const { models } = await response.json();
+    return models?.find(item => item.name === model || item.model === model)?.context_length ?? null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function openAiClient(provider, { baseUrl, apiKey, model, thinking }) {
