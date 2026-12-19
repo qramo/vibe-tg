@@ -246,13 +246,37 @@ kbd {
 .chat-progress span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-session {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
   background: #f8fbf9;
 }
-.chat-gauge { display: grid; flex: 1 1 auto; gap: 4px; min-width: 0; }
+.chat-mode {
+  display: inline-flex;
+  flex: 0 0 auto;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #eff5f2;
+}
+.chat-mode-button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chat-mode-button[aria-pressed="true"] { color: #fff; background: var(--green); }
+.chat-mode-button:not([aria-pressed="true"]):hover:not(:disabled) { color: var(--ink); }
+.chat-mode-button:disabled { opacity: .45; cursor: not-allowed; }
+.chat-gauge { display: grid; flex: 1 1 160px; gap: 4px; min-width: 0; }
 .chat-gauge-text {
   overflow: hidden;
   color: var(--muted);

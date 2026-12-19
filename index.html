@@ -70,6 +70,10 @@
             <span id="chat-progress-text"></span>
           </div>
           <div class="chat-session">
+            <div class="chat-mode" role="group" aria-label="Chat の作り方">
+              <button type="button" id="chat-mode-step" class="chat-mode-button" aria-pressed="true" title="1回の指示ごとに、今のプログラムにコメント付きで追記します">少しずつ足す</button>
+              <button type="button" id="chat-mode-whole" class="chat-mode-button" aria-pressed="false" title="依頼に合わせてプログラム全体を作ります">まとめて作る</button>
+            </div>
             <div id="chat-gauge" class="chat-gauge">
               <span id="chat-gauge-text" class="chat-gauge-text">文脈 –</span>
               <div id="chat-gauge-bar" class="chat-gauge-bar" role="meter" aria-label="AIに送る文脈の量（推定）" aria-valuemin="0" aria-valuemax="4096" aria-valuenow="0">
@@ -81,7 +85,7 @@
           <div id="chat-log" class="chat-log" aria-live="polite"></div>
           <form id="chat-form" class="chat-form">
             <label class="sr-only" for="chat-input">AIへの依頼</label>
-            <textarea id="chat-input" rows="2" placeholder="例：家を描いて（Enterで送信、Shift+Enterで改行、Escで中止）" disabled></textarea>
+            <textarea id="chat-input" rows="2" placeholder="例：前に100歩進んで（Enterで送信、Shift+Enterで改行、Escで中止）" disabled></textarea>
             <button type="submit" id="chat-send" class="chat-send" disabled>送信</button>
           </form>
         </div>

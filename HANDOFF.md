@@ -71,9 +71,10 @@ module からは、classic script のトップレベル宣言（`interpreter`、
 ## この LOGO 方言の制約（LLM プロンプトにも反映済み）
 
 - 数値は 0 以上の整数のみ（Tokenizer が `.` と単項の `-` を扱えない）。
-- 変数は定義の引数（`:name`）だけです。`make`、`repcount`、`setxy`、`arc`、コメント `;` はありません。
+- 変数は定義の引数（`:name`）だけです。`make`、`repcount`、`setxy`、`arc` はありません。
   - 定義の外で `:x` を使うと、インタプリタは TypeError で止まります。変換器（`textToWorkspaceState`）はこれを事前にエラーにします。
-- `label "TEXT` は行末までが文字列です。そのため、ブロック → テキスト生成では label を含む `repeat`/`if` を複数行で出力します。
+- `;` から行末まではコメントです（`Tokenizer.tokenTypes.COMMENT`）。`Parser` は実行時にコメントを除外し、ブロックエディターでは `logo_comment`（「メモ」ブロック）と 1対1 で往復変換します。`label "TEXT` の中の `;` は文字列のままです。
+- `label "TEXT` と `;` コメントは行末までがテキストです。そのため、ブロック → テキスト生成ではこれらを含む `repeat`/`if` を複数行で出力します。
 - 実行速度は 10 ステップ/秒です（`parser.fps`）。
 
 ## 上流コードへの変更（`js/logo.js`）
@@ -96,17 +97,19 @@ module からは、classic script のトップレベル宣言（`interpreter`、
 - 言語を切り替えたとき、新しい言語の保存済みプログラムがなければ、元の言語のプログラムを新しい言語に翻訳して引き継ぐ（`blocks.js`。上流は空にしていた）。
 - 「画面を消去」（`Interpreter.clear()`）は絵とペンの状態だけを戻し、エディタは消さない。エディタを消すのは新しい `clearCode()`（「コードを消去」ボタン。中身があれば `site.js` で確認ダイアログを出す）。上流の `clear()` はエディタも消していた。言語切り替え時の `clear()` → `setEditor(保存済みの最後の実行)` の流れはそのまま動く。
 - 「実行」と「画面を消去」のたびに、ペンを初期状態に戻す（`Turtle.resetPen()`：ペンを下ろす、色は黒、太さ1、文字の大きさ既定、タートル表示）。以前は前回の `pu` や色が持ち越され、`pu` で終わるプログラムの次の実行で線が描かれなかった。描いた絵と背景色は残る。
+- `;` コメント対応：`Tokenizer` が `COMMENT` トークンを出し、`Parser.initializeParsing()` で実行対象から除外する（ステップ数も消費しない）。
+- ステップ追記用の早送り実行：`Parser.parse(tokens, fastForwardUntil)` と `Interpreter.run({ clearFirst, fastForwardUntil, fastForwardToLastComment })` を追加。追記時は画面を初期化したあと直前のコメント位置まで同期実行で一気に再現し、今回足した手順だけを通常速度でアニメーションする。早送り中は `wait` の待機をスキップする。
 
 ## テスト
 
-ページを開くと全テストが自動で実行され、結果が console に `TEST PASSED/FAILED` で出ます（2026-10-14 時点で計164件、全件合格）。各 `run…Tests` は全件合格なら `true` を返します。
+ページを開くと全テストが自動で実行され、結果が console に `TEST PASSED/FAILED` で出ます（計175件、全件合格）。各 `run…Tests` は全件合格なら `true` を返します。
 
 | 種類 | 件数 | 手動で実行するとき（console） |
 |---|---|---|
-| Tokenizer | 31 | `runTokenizerTests(i18n)` |
-| Parser | 30 | `runParserTests(Tokenizer, Parser, i18n)` |
+| Tokenizer | 35 | `runTokenizerTests(i18n)` |
+| Parser | 32 | `runParserTests(Tokenizer, Parser, i18n)` |
 | Turtle | 9 | `runTurtleTests(Turtle)` |
-| ブロック変換 | 50 | `(await import('./test/blocktests.js')).runBlockTests(await import('./js/blocks.js'))` |
+| ブロック変換 | 55 | `(await import('./test/blocktests.js')).runBlockTests(await import('./js/blocks.js'))` |
 | ペン判定 | 25 | `(await import('./test/penchecktests.js')).runPenCheckTests(await import('./js/pencheck.js'))` |
 | 撮影 | 4 | `await (await import('./test/snapshottests.js')).runSnapshotTests(await import('./js/snapshot.js'))` |
 | 外部モデル | 15 | `await (await import('./test/providertests.js')).runProviderTests(await import('./js/providers.js'))` |
@@ -187,6 +190,10 @@ Scratch Blocks 2.x は Blockly 12 を同梱した単一の ESM（`dist/main.mjs`
   - `snapshot.js` は、描かれた範囲（背景色と違う画素の範囲）を切り出し、余白15%を付けて拡大してから渡します。最小は120px 四方です。`fd 5` の小さな丸が、336px の画像では点のようになり、画像モデルが誤解していたためです。
   - `navigator.storage.persist()` で保存データの保持を頼んでいます。検証用ブラウザーでは保存容量の上限に達して、OPFS のモデルが消され、何度も取り直しになりました。
   - 判定の質：Phi-3.5-vision は判定が甘く、描かれていないもの（煙突など）を説明することがあります。ラベルの文字（"HOUSE" など）を読んで合格にしたため、「文字は無視」「まず説明」と聞き方を工夫しています。見本の星を「五芒星」と正しく見抜き、指摘から直させるところまでは確認済みです。
+- **Chat の2つのモード（`settings.mode`: `'step'` 既定 / `'whole'`）**:
+  - `少しずつ足す`（`'step'`、既定）：`STEP_MODE_ADDENDUM` をシステムプロンプト末尾に足し、今回の指示分のコマンドだけを出力させる。今のプログラム末尾に `; チャットN: <依頼文>` のコメント付きで追記し（`appendStepProgram`）、直前までを早送りしてから今回分だけアニメーション実行する。`cs`/`clean` が意図せず混ざった場合は再試行で除き、ペン上げ移動3回以下の単発ステップはペン判定で弾かない。画像見直しはスキップ。各ステップには「この1歩を取り消す」ボタンを付け、直前のコード・キャンバスに即戻せる。
+  - `まとめて作る`（`'whole'`）：従来どおり依頼に合わせてプログラム全体を生成する。
+  - モード切替に合わせて入力欄のプレースホルダーと初期文例チップも切り替わる。
 - **文脈ゲージ**: 内訳は「指示文・履歴・依頼と今のプログラム・出力用の枠」です。
   - 推定は文字数ベースで、ASCII は 3.5 文字＝1トークン、それ以外は 1 文字＝1トークン、1メッセージあたり +8 として計算します。
   - 生成のたびに、WebLLM が返す実際の `usage.prompt_tokens`（`stream_options.include_usage`）との比で倍率 `tokenScale` を補正します。補正後は実測とおおむね数%以内で一致しました。

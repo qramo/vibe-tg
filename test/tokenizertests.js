@@ -694,6 +694,57 @@ function runTokenizerTests(i18n) {
             ]
         )
     );
+    tests.push(
+        assertTokens(
+            'Semicolon comment line before command',
+            "English",
+            "; チャット1: 前に100歩進んで\nfd 100",
+            [
+                new Token(0,    "チャット1: 前に100歩進んで", Tokenizer.tokenTypes.COMMENT,   Tokenizer.primitives.NONE),
+                new Token(18,   Tokenizer.LF,              Tokenizer.tokenTypes.DELIMITER, Tokenizer.primitives.NONE),
+                new Token(19,   "fd",                      Tokenizer.tokenTypes.PRIMITIVE, Tokenizer.primitives.FORWARD),
+                new Token(22,   "100",                     Tokenizer.tokenTypes.NUMBER,    Tokenizer.primitives.NONE)
+            ]
+        )
+    );
+    tests.push(
+        assertTokens(
+            'Inline comment and full-width semicolon comment',
+            "English",
+            "fd 50 ; inline\n； 全角コメント",
+            [
+                new Token(0,    "fd",         Tokenizer.tokenTypes.PRIMITIVE, Tokenizer.primitives.FORWARD),
+                new Token(3,    "50",         Tokenizer.tokenTypes.NUMBER,    Tokenizer.primitives.NONE),
+                new Token(6,    "inline",     Tokenizer.tokenTypes.COMMENT,   Tokenizer.primitives.NONE),
+                new Token(14,   Tokenizer.LF, Tokenizer.tokenTypes.DELIMITER, Tokenizer.primitives.NONE),
+                new Token(15,   "全角コメント", Tokenizer.tokenTypes.COMMENT,   Tokenizer.primitives.NONE)
+            ]
+        )
+    );
+    tests.push(
+        assertTokens(
+            'Empty comment line',
+            "English",
+            ";\nfd 10",
+            [
+                new Token(0,    "",           Tokenizer.tokenTypes.COMMENT,   Tokenizer.primitives.NONE),
+                new Token(1,    Tokenizer.LF, Tokenizer.tokenTypes.DELIMITER, Tokenizer.primitives.NONE),
+                new Token(2,    "fd",         Tokenizer.tokenTypes.PRIMITIVE, Tokenizer.primitives.FORWARD),
+                new Token(5,    "10",         Tokenizer.tokenTypes.NUMBER,    Tokenizer.primitives.NONE)
+            ]
+        )
+    );
+    tests.push(
+        assertTokens(
+            'Semicolon inside LABEL text is part of the text, not a comment',
+            "English",
+            'label "a;b',
+            [
+                new Token(0,    "label", Tokenizer.tokenTypes.PRIMITIVE, Tokenizer.primitives.LABEL),
+                new Token(7,    "a;b",   Tokenizer.tokenTypes.TEXT,      Tokenizer.primitives.NONE)
+            ]
+        )
+    );
 
     return tests.every(test => test);
 }

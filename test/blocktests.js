@@ -68,6 +68,22 @@ export function runBlockTests({ checkProgram, roundTripProgram }) {
         "repeat 3 [test 10 rt 120]"
     ])));
     tests.push(assertAccepted("a color number out of range", "setpc 16 fd 10"));
+    tests.push(assertAccepted("step comments between commands", lines([
+        "; チャット1: 前に100歩進んで",
+        "fd 100",
+        "; チャット2: 右に90度回って",
+        "rt 90"
+    ])));
+    tests.push(assertAccepted("comments inside repeat and procedures", lines([
+        "to step",
+        "  ; inside procedure",
+        "  repeat 2 [",
+        "    ; inside repeat",
+        "    fd 20",
+        "  ]",
+        "end",
+        "step"
+    ])));
 
     tests.push(assertRejected("an unclosed code block", "repeat 2 [fd 10"));
     tests.push(assertRejected("an unmatched closing bracket", "fd 10 ]"));
@@ -84,6 +100,9 @@ export function runBlockTests({ checkProgram, roundTripProgram }) {
     tests.push(assertRoundTrip("English", { name: "STOP outside a procedure", code: ["repeat 3 [fd 10 stop]"] }));
     tests.push(assertRoundTrip("English", { name: "nested arithmetic", code: ["fd (10 + 20) * 2 - 100 / (2 + 3)"] }));
     tests.push(assertRoundTrip("English", { name: "parameter names with digits", code: ["to ball2 :r1 :r2", "  fd :r1 + :r2", "end", "ball2 10 20"] }));
+    tests.push(assertRoundTrip("English", { name: "step comments", code: ["; チャット1: 前に100歩進んで", "fd 100", "; チャット2: 右に90度回って", "rt 90"] }));
+    tests.push(assertRoundTrip("Japanese", { name: "step comments in Japanese", code: ["; チャット1: 前に100歩進んで", "まえ 100", "; チャット2: 右に90度回って", "みぎ 90"] }));
+    tests.push(assertRoundTrip("English", { name: "comment inside repeat", code: ["repeat 4 [", "  ; 辺を描く", "  fd 50", "  rt 90", "]"] }));
     ["English", "Spanish", "Japanese"].forEach(language => {
         i18n[language].examples.forEach(example => tests.push(assertRoundTrip(language, example)));
     });

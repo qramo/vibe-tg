@@ -85,6 +85,7 @@ const BLOCK_STYLES = {
   data: ['#FF8C1A', '#FF8000', '#DB6E00'],
   data_lists: ['#FF661A', '#FF5500', '#E64D00'],
   more: ['#FF6680', '#FF4D6A', '#FF3355'],
+  comment: ['#7C8B96', '#677681', '#53626D'],
   textField: ['#FFFFFF', '#FFFFFF', '#DDDDDD']
 };
 
@@ -195,6 +196,18 @@ function defineBlocks() {
         args0: [{ type: 'field_input', name: 'TEXT', text: 'こんにちは' }],
         extensions: ['colours_looks', 'shape_statement']
       });
+    }
+  };
+
+  Blocks.logo_comment = {
+    init() {
+      this.jsonInit({
+        message0: 'メモ %1',
+        args0: [{ type: 'field_input', name: 'TEXT', text: 'メモ' }],
+        style: 'comment',
+        extensions: ['shape_statement']
+      });
+      this.setTooltip('実行には影響しないメモ（コメント）です。コードでは「; …」になります。');
     }
   };
 
@@ -357,7 +370,8 @@ function buildToolbox() {
           ...Object.keys(COMPARISON).map(type => block(type, { OPERAND1: numberShadow(), OPERAND2: numberShadow(50) }))
         ]
       },
-      { kind: 'category', name: '定義', colour: '#FF6680', contents: procedureContents }
+      { kind: 'category', name: '定義', colour: '#FF6680', contents: procedureContents },
+      { kind: 'category', name: 'メモ', colour: '#7C8B96', contents: [block('logo_comment')] }
     ]
   };
 }
@@ -413,14 +427,15 @@ function conditionCode(target) {
   return '0 > 1';
 }
 
-function isLabelLine(line) {
-  return line.trimStart().startsWith(`${keyword('LABEL')} "`);
+function isLineTerminated(line) {
+  const trimmed = line.trimStart();
+  return trimmed.startsWith(`${keyword('LABEL')} "`) || trimmed.startsWith(';');
 }
 
 function bracketed(header, body) {
   if (body.length === 0) return [`${header} []`];
   const oneLine = body.map(line => line.trim()).join(' ');
-  if (!body.some(isLabelLine) && oneLine.length <= 48) return [`${header} [${oneLine}]`];
+  if (!body.some(isLineTerminated) && oneLine.length <= 48) return [`${header} [${oneLine}]`];
   return [`${header} [`, ...body.map(line => `  ${line}`), ']'];
 }
 
@@ -438,6 +453,10 @@ function statementLines(block) {
   switch (block.type) {
     case 'logo_label':
       return [`${keyword('LABEL')} "${block.getFieldValue('TEXT')}`];
+    case 'logo_comment': {
+      const text = block.getFieldValue('TEXT').replace(/\r?\n/g, ' ').trim();
+      return [text ? `; ${text}` : ';'];
+    }
     case 'control_repeat':
       return bracketed(`${keyword('REPEAT')} ${valueCode(block, 'TIMES')}`, sequenceLines(block.getInputTargetBlock('SUBSTACK')));
     case 'control_if':
@@ -563,6 +582,9 @@ function textToWorkspaceState(text, tokenizer = interpreter.tokenizer) {
 
   function statement() {
     const token = next();
+    if (token.tokenType === Tokenizer.tokenTypes.COMMENT) {
+      return { type: 'logo_comment', fields: { TEXT: token.text } };
+    }
     if (token.tokenType === Tokenizer.tokenTypes.PROCEDURE_NAME) {
       const params = procedures[token.text];
       if (!params) throw new ConversionError(`定義されていない命令「${token.text}」があります。`);
@@ -740,6 +762,76 @@ export function applyProgram(text) {
   return code;
 }
 
+/** Puts a program already written in the currently selected LOGO language into the editor and blocks. */
+export function applyLocalProgram(text) {
+  if (!workspace) {
+    editor.value = text;
+    return text;
+  }
+  if (!text.trim()) {
+    loadState(textToWorkspaceState(''));
+    editor.value = '';
+    lastSyncedText = '';
+    if (view === 'blocks') scrollToStart();
+    return '';
+  }
+  loadText(text);
+  const code = generateCode();
+  editor.value = code;
+  lastSyncedText = code;
+  if (view === 'blocks') scrollToStart();
+  return code;
+}
+
+/** Returns true when the English LOGO snippet contains at least one executable token (not just comments/newlines). */
+export function hasCommands(text) {
+  return englishTokenizer().tokenize(text).some(token =>
+    token.tokenType !== Tokenizer.tokenTypes.COMMENT &&
+    !(token.tokenType === Tokenizer.tokenTypes.DELIMITER && token.text === Tokenizer.LF)
+  );
+}
+
+/**
+ * Appends an English LOGO step (preceded by a comment marker) to the existing program in the current LOGO language.
+ * Throws ConversionError if the existing editor program cannot be parsed as blocks.
+ */
+export function appendStepProgram(stepEnglishCode, commentLabel) {
+  const commentLine = `; ${commentLabel.replace(/\r?\n/g, ' ').trim()}`;
+  const language = currentLanguage();
+  const existing = editor.value.trim();
+  if (!workspace) {
+    const combined = existing ? `${existing}\n${commentLine}\n${stepEnglishCode}` : `${commentLine}\n${stepEnglishCode}`;
+    editor.value = combined;
+    return combined;
+  }
+  const existingEnglish = existing
+    ? (language === 'English' ? existing : translateProgram(existing, language, 'English'))
+    : '';
+  const combinedEnglish = existingEnglish
+    ? `${existingEnglish}\n${commentLine}\n${stepEnglishCode}`
+    : `${commentLine}\n${stepEnglishCode}`;
+  const state = textToWorkspaceState(combinedEnglish, englishTokenizer());
+  // If the new step redefines an existing procedure name, keep the newer definition.
+  const seenDefs = new Set();
+  const deduped = [];
+  for (let i = state.blocks.blocks.length - 1; i >= 0; i--) {
+    const b = state.blocks.blocks[i];
+    if (b.type === 'logo_procedure_def') {
+      const name = b.fields?.NAME;
+      if (seenDefs.has(name)) continue;
+      seenDefs.add(name);
+    }
+    deduped.unshift(b);
+  }
+  state.blocks.blocks = deduped;
+  loadState(state);
+  const code = generateCode();
+  editor.value = code;
+  lastSyncedText = code;
+  if (view === 'blocks') scrollToStart();
+  return code;
+}
+
 /** Converts a program to blocks and back on a throwaway workspace, in the given LOGO language (used by the tests). */
 export function roundTripProgram(text, language) {
   return translateProgram(text, language, language);
@@ -848,8 +940,8 @@ function hookInterpreter() {
   };
 
   const run = interpreter.run.bind(interpreter);
-  interpreter.run = () => {
-    run();
+  interpreter.run = (...args) => {
+    run(...args);
     if (view === 'blocks' && !hasStartBlock()) {
       setStatus('「旗が押されたとき」ブロックの下に、実行したいブロックをつなげてください。');
     }

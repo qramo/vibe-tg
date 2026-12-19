@@ -1,6 +1,6 @@
 // AI Chat: an LLM writes LOGO programs, which are checked, put into the editor and run.
 // The model runs in the browser (WebLLM) or behind an external API (js/providers.js).
-import { checkProgram, applyProgram, selectView, translateProgram, currentLanguage } from './blocks.js';
+import { checkProgram, applyProgram, applyLocalProgram, appendStepProgram, hasCommands, selectView, translateProgram, currentLanguage } from './blocks.js';
 import { WEBLLM_URL } from './webllm.js';
 import { findPenUpProblem } from './pencheck.js';
 import { renderSnapshot } from './snapshot.js';
@@ -112,6 +112,20 @@ const LOGO_GRAMMAR = [
   'name ::= [a-z]+'
 ].join('\n');
 
+// Added to the system prompt in step-by-step mode so the model writes only the next commands to append.
+const STEP_MODE_ADDENDUM = `
+
+Step-by-step append mode (ACTIVE):
+- The user is building a drawing one small step at a time.
+- Reply ONLY with the new commands to APPEND for this single request. Do NOT repeat earlier commands.
+- Do NOT use cs (clearscreen) or clean unless the user explicitly asks to clear the screen.
+- Do NOT use home unless the user explicitly asks to go back to the center.
+- Do NOT write comments; the app inserts step comments automatically.
+- Keep it concise: for "前に100歩進んで" write only \`fd 100\`, for "右に90度回って" write only \`rt 90\`.`;
+
+// Requests that explicitly ask to clear the screen, where cs / clean is intentional even in step mode.
+const CLEAR_REQUEST = /消して|消去|クリア|リセット|最初から|やり直|clear|reset/i;
+
 // FNV-1a hashes of earlier default system prompts. A saved copy of one of them is treated as "use the default",
 // so people who once pressed Save still get prompt improvements. Add the old hash here whenever the default changes.
 const RETIRED_DEFAULT_PROMPTS = ['daf0cfbf', 'd7d65135', '02a20e71', '8128ff8e', '8df819b7'];
@@ -136,6 +150,7 @@ Ignore any written words, and do not imagine colors, faces or details that are n
 
 const DEFAULT_SETTINGS = {
   model: 'Qwen3-4B-q4f16_1-MLC',
+  mode: 'step',
   temperature: 0.3,
   maxRetries: 2,
   maxTokens: 1024,
@@ -162,7 +177,14 @@ const DEFAULT_SETTINGS = {
 // Requests that point at an earlier picture. Words like 前の alone are left out, since 前の足 means "front legs".
 const EARLIER_PICTURE = /さっき|先ほど|前回|もう一度|もう一回|もういっかい|前の絵|前のプログラム|前に描いた|同じ絵|元の絵|again|previous/i;
 
-const SUGGESTIONS = ['家を描いて', '花を描いて', '雪だるまを描いて', '六角形を色を変えながら回転させて描いて'];
+const SUGGESTIONS = {
+  step: ['前に100歩進んで', '右に90度回って', 'ペンの色を赤にして', '一辺80の四角を描いて'],
+  whole: ['家を描いて', '花を描いて', '雪だるまを描いて', '六角形を色を変えながら回転させて描いて']
+};
+const INPUT_PLACEHOLDERS = {
+  step: '例：前に100歩進んで（Enterで送信、Shift+Enterで改行、Escで中止）',
+  whole: '例：家を描いて（Enterで送信、Shift+Enterで改行、Escで中止）'
+};
 
 // Every model in MODELS is configured with a 4096-token context in WebLLM 0.2.85.
 const CONTEXT_WINDOW = 4096;
@@ -194,8 +216,10 @@ let visionLoaded = false;
 let loading = false;
 let generating = false;
 let interrupted = false;
-// Successful exchanges only ({ request, code, applied }); failed attempts are left out so the model does not copy them.
+// Successful exchanges only ({ request, code, applied, ... }); failed attempts are left out so the model does not copy them.
 let history = [];
+// Step entries rendered in the current chat log, kept so old undo buttons stay disabled even after history trims.
+let stepEntries = [];
 // Scales the character-based estimate to the loaded model's tokenizer, learned from the real prompt token counts.
 let tokenScale = 1;
 let lastUsage = null;
@@ -219,6 +243,7 @@ function loadSettings() {
     merged.systemPrompt ??= DEFAULT_SYSTEM_PROMPT;
     merged.visionPrompt ??= DEFAULT_VISION_PROMPT;
     if (!MODELS.some(model => model.id === merged.model)) merged.model = DEFAULT_SETTINGS.model;
+    if (merged.mode !== 'step' && merged.mode !== 'whole') merged.mode = DEFAULT_SETTINGS.mode;
     if (merged.provider !== 'browser' && !PROVIDERS[merged.provider]) merged.provider = 'browser';
     merged.remote = Object.fromEntries(Object.keys(PROVIDERS).map(id => {
       const { noThinking, ...saved } = stored.remote?.[id] ?? {};
@@ -267,6 +292,38 @@ function storeKey(id, key, remember) {
 
 function isRemote() {
   return settings.provider !== 'browser';
+}
+
+function isStepMode() {
+  return settings.mode === 'step';
+}
+
+function buildSystemPrompt() {
+  return isStepMode() ? settings.systemPrompt + STEP_MODE_ADDENDUM : settings.systemPrompt;
+}
+
+/** Picks the next "チャットN" number based on existing step comments in the editor. */
+export function nextStepNumber(programText) {
+  let max = 0;
+  for (const match of programText.matchAll(/^\s*;\s*チャット(\d+)\b/gm)) {
+    max = Math.max(max, Number(match[1]));
+  }
+  return max + 1;
+}
+
+/** Builds a concise single-line comment label such as "チャット1: 前に100歩進んで". */
+export function formatStepComment(stepNumber, request) {
+  const clean = request.replace(/\s+/g, ' ').trim();
+  const short = clean.length > 36 ? `${clean.slice(0, 36)}…` : clean;
+  return short ? `チャット${stepNumber}: ${short}` : `チャット${stepNumber}`;
+}
+
+function hasUnwantedClear(englishCode, request) {
+  if (CLEAR_REQUEST.test(request)) return false;
+  const tokens = new Tokenizer(i18n.English.primitiveAliases).tokenize(englishCode);
+  return tokens.some(token =>
+    token.primitive === Tokenizer.primitives.CLEARSCREEN || token.primitive === Tokenizer.primitives.CLEAN
+  );
 }
 
 function remoteModel(id = settings.provider) {
@@ -613,7 +670,43 @@ function updateUi() {
   sendButton.title = generating ? 'Esc キーでも中止できます' : '';
   sendButton.classList.toggle('is-stop', generating);
   $('chat-new').disabled = generating;
+  $('chat-mode-step').setAttribute('aria-pressed', String(isStepMode()));
+  $('chat-mode-whole').setAttribute('aria-pressed', String(!isStepMode()));
+  $('chat-mode-step').disabled = generating;
+  $('chat-mode-whole').disabled = generating;
+  input.placeholder = INPUT_PLACEHOLDERS[settings.mode];
+  refreshUndoButtons();
   updateGauge();
+}
+
+function setMode(mode) {
+  if (generating || settings.mode === mode) return;
+  settings.mode = mode;
+  saveSettings();
+  if (!log.querySelector('.chat-msg')) {
+    log.replaceChildren();
+    showSuggestions();
+  } else {
+    addNote(mode === 'step'
+      ? '「少しずつ足す」モードに切り替えました（次の指示から今のプログラムにコメント付きで追記します）。'
+      : '「まとめて作る」モードに切り替えました（次の指示からプログラム全体を作ります）。');
+  }
+  updateUi();
+}
+
+function refreshUndoButtons() {
+  const current = editor.value.trim();
+  const latest = history.at(-1);
+  stepEntries.forEach(entry => {
+    const button = entry.undoButton;
+    if (!button) return;
+    if (entry.undone) {
+      button.disabled = true;
+      button.textContent = '取り消し済み';
+      return;
+    }
+    button.disabled = generating || latest !== entry || current !== entry.applied.trim();
+  });
 }
 
 // ---------- Context gauge ----------
@@ -642,7 +735,7 @@ function formatNumber(value) {
 
 function updateGauge() {
   const pending = input.value.trim() || '　';
-  const system = estimate([{ role: 'system', content: settings.systemPrompt }]);
+  const system = estimate([{ role: 'system', content: buildSystemPrompt() }]);
   const past = estimate(historyMessages(history));
   const user = estimate([{ role: 'user', content: buildUserMessage(pending) }]);
   const output = outputLimit();
@@ -677,7 +770,7 @@ function historyMessages(items) {
 
 function buildMessages(request, items = history) {
   return [
-    { role: 'system', content: settings.systemPrompt },
+    { role: 'system', content: buildSystemPrompt() },
     ...historyMessages(items),
     { role: 'user', content: buildUserMessage(request) }
   ];
@@ -696,10 +789,13 @@ function fitHistory(request) {
 
 function startNewSession() {
   history = [];
+  stepEntries = [];
   lastUsage = null;
   programAtNewSession = editor.value.trim();
   log.replaceChildren();
-  addNote('新しい会話を始めました。エディタのプログラムは残りますが、手で直すまでAIには見せません。');
+  addNote(isStepMode()
+    ? '新しい会話を始めました。エディタのプログラムは残ります（少しずつ足すモードでは、その続きに追記します）。'
+    : '新しい会話を始めました。エディタのプログラムは残りますが、手で直すまでAIには見せません。');
   showSuggestions();
   updateUi();
 }
@@ -729,12 +825,13 @@ function addNote(text, kind = '') {
 function addActions(actions) {
   const row = document.createElement('div');
   row.className = 'chat-actions';
-  actions.forEach(({ label, onClick }) => {
+  actions.forEach(({ label, onClick, bind }) => {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'chat-button';
     button.textContent = label;
     button.addEventListener('click', onClick);
+    bind?.(button);
     row.append(button);
   });
   log.append(row);
@@ -744,7 +841,7 @@ function addActions(actions) {
 function showSuggestions() {
   const row = document.createElement('div');
   row.className = 'chat-suggestions';
-  SUGGESTIONS.forEach(text => {
+  SUGGESTIONS[settings.mode].forEach(text => {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'chat-chip';
@@ -757,9 +854,10 @@ function showSuggestions() {
     });
     row.append(button);
   });
-  addNote(isRemote()
-    ? '描きたいものを伝えてください。'
-    : '描きたいものを伝えてください。初回はモデルのダウンロード（数GB）に時間がかかります。');
+  const intro = isStepMode()
+    ? '少しずつ足すモードです。1歩ずつ指示すると、今のプログラムにコメント付きで追記します。'
+    : 'まとめて作るモードです。描きたいものを伝えると、プログラム全体を書きます。';
+  addNote(isRemote() ? intro : `${intro}初回はモデルのダウンロード（数GB）に時間がかかります。`);
   log.append(row);
 }
 
@@ -954,22 +1052,78 @@ function currentProgram() {
   if (!settings.includeCode) return '';
   const program = editor.value.trim();
   if (!program) return '';
-  // The model's last program is already in the history; send the editor only after someone changed it.
-  if (history.length && program === history.at(-1).applied.trim()) return '';
-  if (program === programAtNewSession) return '';
+  // In whole-program mode, skip resending what is already in the last reply (or left over from before "New chat").
+  if (!isStepMode()) {
+    if (history.length && program === history.at(-1).applied.trim()) return '';
+    if (program === programAtNewSession) return '';
+  }
   // The prompt teaches English commands, so Japanese or Spanish programs are translated first.
   return inEnglish(program);
 }
 
 function buildUserMessage(request) {
   const program = currentProgram();
+  if (isStepMode()) {
+    if (!program) return `依頼: ${request}\n（この指示分のコマンドだけを書いてください。画面を消去する cs は入れないでください。）`;
+    return `ここまでのプログラム:\n\`\`\`logo\n${program}\n\`\`\`\n\n次に足す依頼: ${request}\n（ここまでのプログラムは繰り返さず、この依頼で末尾に足すコマンドだけを書いてください。）`;
+  }
   if (!program) return request;
   return `現在のプログラム:\n\`\`\`logo\n${program}\n\`\`\`\n\n依頼: ${request}\n（今の絵を変える依頼なら現在のプログラムを直し、新しい絵の依頼なら新しく書いてください。）`;
 }
 
-function onSuccess(request, code) {
+function undoStep(entry) {
+  if (generating || entry.undone || history.at(-1) !== entry || editor.value.trim() !== entry.applied.trim()) {
+    refreshUndoButtons();
+    addNote('そのあとにプログラムが変更されているため、この1歩だけは取り消せません。', 'warn');
+    return;
+  }
+  let restored = entry.previousProgram;
+  if (restored.trim() && currentLanguage() !== entry.previousLanguage) {
+    try {
+      restored = translateProgram(restored, entry.previousLanguage, currentLanguage()) ?? restored;
+    } catch (_) { /* keep the original text if translation fails */ }
+  }
+  applyLocalProgram(restored);
+  entry.undone = true;
+  history.pop();
+  if (restored.trim()) {
+    interpreter.run({ clearFirst: true, fastForwardUntil: Infinity });
+  } else {
+    interpreter.clear();
+  }
+  addNote(`「${entry.marker}」を取り消して、直前の状態に戻しました。`);
+  updateUi();
+}
+
+function onSuccess(request, code, mode) {
+  if (mode === 'step') {
+    const previousProgram = editor.value;
+    const previousLanguage = currentLanguage();
+    const stepNumber = nextStepNumber(previousProgram);
+    const marker = formatStepComment(stepNumber, request);
+    const applied = appendStepProgram(code, marker);
+    const entry = { request, code, applied, mode: 'step', previousProgram, previousLanguage, marker, undone: false, undoButton: null };
+    history.push(entry);
+    stepEntries.push(entry);
+    const runStep = () => interpreter.run({ clearFirst: true, fastForwardToLastComment: marker });
+    const actions = [
+      { label: 'ブロックで見る', onClick: () => selectView('blocks') },
+      { label: 'コードで見る', onClick: () => selectView('text') },
+      { label: 'この1歩を取り消す', onClick: () => undoStep(entry), bind: button => { entry.undoButton = button; } }
+    ];
+    if (settings.autoRun) {
+      runStep();
+      addNote(`✓ ${marker} を追記して実行しました。`);
+    } else {
+      actions.unshift({ label: '実行', onClick: runStep });
+      addNote(`✓ ${marker} を追記しました。`);
+    }
+    addActions(actions);
+    refreshUndoButtons();
+    return applied;
+  }
   const applied = applyProgram(code);
-  history.push({ request, code, applied });
+  history.push({ request, code, applied, mode: 'whole' });
   const actions = [
     { label: 'ブロックで見る', onClick: () => selectView('blocks') },
     { label: 'コードで見る', onClick: () => selectView('text') }
@@ -982,6 +1136,7 @@ function onSuccess(request, code) {
     addNote('✓ ブロックに変換しました。');
   }
   addActions(actions);
+  refreshUndoButtons();
   return applied;
 }
 
@@ -1113,10 +1268,28 @@ function onFailure(code, error) {
 }
 
 async function handleRequest(request) {
+  const mode = settings.mode;
   generating = true;
   interrupted = false;
   updateUi();
   addMessage('user', request);
+  // In step mode, make sure any existing editor code can be parsed before asking the model to append to it.
+  let existingEnglish = '';
+  if (mode === 'step' && editor.value.trim()) {
+    try {
+      const existing = editor.value.trim();
+      existingEnglish = currentLanguage() === 'English'
+        ? existing
+        : (translateProgram(existing, currentLanguage(), 'English') ?? existing);
+      const existingError = checkProgram(existingEnglish);
+      if (existingError) throw new Error(existingError);
+    } catch (error) {
+      addNote(`今のプログラムにブロック変換できない箇所があるため追記できません：${error.message ?? error} コードタブで直すか、「コードを消去」してから試してください。`, 'error');
+      generating = false;
+      updateUi();
+      return;
+    }
+  }
   // With no earlier program the model would "redraw" one of the samples in the system prompt, so answer here instead.
   if (!history.length && !currentProgram() && EARLIER_PICTURE.test(request)) {
     addMessage('assistant', 'この会話ではまだ何も描いていないので、前の絵が分かりません。描きたいものを教えてください。');
@@ -1126,7 +1299,7 @@ async function handleRequest(request) {
   }
   if (isRemote() && settings.provider !== 'local' && !notifiedProviders.has(settings.provider)) {
     notifiedProviders.add(settings.provider);
-    addNote(`依頼文と今のプログラム${settings.useVision ? '、描いた絵の画像' : ''}を ${PROVIDERS[settings.provider].shortLabel} の API に送ります。`);
+    addNote(`依頼文と今のプログラム${settings.useVision && mode === 'whole' ? '、描いた絵の画像' : ''}を ${PROVIDERS[settings.provider].shortLabel} の API に送ります。`);
   }
   fitHistory(request);
   const base = buildMessages(request);
@@ -1144,33 +1317,50 @@ async function handleRequest(request) {
       if (interrupted) return;
       const textOnly = isTextReply(reply);
       const code = extractCode(reply);
-      const error = textOnly ? 'AIの返事にプログラムがありませんでした。' : checkProgram(code);
-      const penProblem = error ? null : findPenUpProblem(code);
-      if (!error && !penProblem) {
-        onSuccess(request, code);
-        if (visionReady()) await reviewWithVision(request, code, base);
+      const noCommands = !textOnly && !hasCommands(code);
+      const combinedEnglish = mode === 'step' && existingEnglish ? `${existingEnglish}\n${code}` : code;
+      const error = textOnly
+        ? 'AIの返事にプログラムがありませんでした。'
+        : noCommands
+          ? 'AIの返事に命令がありませんでした。'
+          : checkProgram(combinedEnglish);
+      const unwantedClear = !error && mode === 'step' && hasUnwantedClear(code, request);
+      const rawPenProblem = error || unwantedClear ? null : findPenUpProblem(combinedEnglish);
+      // In step mode, a short pen-up move such as "pu fd 50" is a legitimate single step.
+      const penProblem = (mode === 'step' && rawPenProblem?.kind === 'nothing' && rawPenProblem.moves <= 3) ? null : rawPenProblem;
+      if (!error && !unwantedClear && !penProblem) {
+        onSuccess(request, code, mode);
+        if (mode === 'whole' && visionReady()) await reviewWithVision(request, code, base);
         return;
       }
       if (attempt === settings.maxRetries) {
-        if (textOnly) {
+        if (textOnly || noCommands) {
           addNote(`エラーが残りました：${error}`, 'error');
         } else if (error) {
           onFailure(code, error);
+        } else if (unwantedClear) {
+          onFailure(code, '絵を消す命令（cs / clean）が入ったままになりました。');
         } else {
           // The program is valid, so show it anyway rather than throwing the work away.
-          onSuccess(request, code);
+          onSuccess(request, code, mode);
           addNote(`注意：${penProblemNote(penProblem)}`, 'warn');
-          if (visionReady()) await reviewWithVision(request, code, base);
+          if (mode === 'whole' && visionReady()) await reviewWithVision(request, code, base);
         }
         return;
       }
-      const note = error ? `エラー：${error}` : penProblemNote(penProblem);
+      const note = error
+        ? `エラー：${error}`
+        : unwantedClear
+          ? '絵を消す命令（cs / clean）が入っていました'
+          : penProblemNote(penProblem);
       addNote(`${note} → AIに修正を頼みます（${attempt + 1}/${settings.maxRetries}）`, 'warn');
-      const feedback = textOnly
-        ? 'Your reply has no program. Write the program for the request, in one code block.'
+      const feedback = textOnly || noCommands
+        ? 'Your reply has no executable commands. Write the LOGO commands for the request, in one code block.'
         : error
-          ? `That program has an error: ${error}\nFix it. Use only the commands in the rules, and reply with the complete corrected program in one code block.`
-          : `${penProblemFeedback(penProblem)}\nReply with the complete corrected program in one code block.`;
+          ? `That program has an error: ${error}\nFix it. Use only the commands in the rules, and reply with ${mode === 'step' ? 'only the corrected commands to append' : 'the complete corrected program'} in one code block.`
+          : unwantedClear
+            ? 'Do not use cs or clean in step-by-step mode, because it erases the drawing made so far. Reply with only the new commands to append in one code block.'
+            : `${penProblemFeedback(penProblem)}\nReply with ${mode === 'step' ? 'only the corrected commands to append' : 'the complete corrected program'} in one code block.`;
       messages = [
         ...base,
         { role: 'assistant', content: `\`\`\`logo\n${code}\n\`\`\`` },
@@ -1216,9 +1406,18 @@ function init() {
   });
   input.addEventListener('input', updateUi);
   $('chat-new').addEventListener('click', startNewSession);
-  // The program can change in the other tabs, so refresh the estimate whenever the chat comes back into view.
-  editor.addEventListener('input', updateGauge);
-  $('tab-chat').addEventListener('click', updateGauge);
+  $('chat-mode-step').addEventListener('click', () => setMode('step'));
+  $('chat-mode-whole').addEventListener('click', () => setMode('whole'));
+  const syncWithEditor = () => {
+    refreshUndoButtons();
+    updateGauge();
+  };
+  // The program can change in the other tabs or toolbar, so refresh the estimate and undo buttons.
+  editor.addEventListener('input', syncWithEditor);
+  $('tab-chat').addEventListener('click', syncWithEditor);
+  $('logo-clear-code').addEventListener('click', () => setTimeout(syncWithEditor, 0));
+  $('logo-examples').addEventListener('change', () => setTimeout(syncWithEditor, 0));
+  $('logo-languages').addEventListener('change', () => setTimeout(syncWithEditor, 0));
   input.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
       event.preventDefault();

@@ -85,11 +85,13 @@ class Tokenizer {
         "PROCEDURE_NAME": 6,
         "END_OF_TOKEN_STREAM": 7,
         "UNKNOWN_TOKEN": 8,
+        "COMMENT": 9,
     };    
     static LF = "\n";
     NUL = "\0";
     TEXT_PREFIX = '"';
     VARIABLE_PREFIX = ":";
+    COMMENT_PREFIX = ";";
     
     constructor(primitiveAliases = []) {
         this.aliases = this.populatePrimitiveAliasesDictionary(primitiveAliases);
@@ -132,6 +134,9 @@ class Tokenizer {
     }
     isTextPrefix(c) {
         return c === this.TEXT_PREFIX;
+    }
+    isCommentPrefix(c) {
+        return c === this.COMMENT_PREFIX;
     }
     isVariablePrefix(c) {
         return c === this.VARIABLE_PREFIX;
@@ -222,6 +227,17 @@ class Tokenizer {
                 }
                 this.putBackCharacter();
                 let token = new Token(startIndex, text, Tokenizer.tokenTypes.TEXT);
+                this.tokens.push(token);
+            } else if (this.isCommentPrefix(this.currentCharacter)) {
+                let startIndex = this.currentIndex;
+                this.getNextCharacter();
+                let comment = "";
+                while (!this.isNewLine(this.currentCharacter) && !(this.isEndOfFile(this.currentCharacter))) {
+                    comment += this.currentCharacter;
+                    this.getNextCharacter();
+                }
+                this.putBackCharacter();
+                let token = new Token(startIndex, comment.trim(), Tokenizer.tokenTypes.COMMENT);
                 this.tokens.push(token);
             } else {
                 if (!this.isEndOfFile(this.currentCharacter)) {
@@ -420,6 +436,9 @@ class Parser {
         }
     }
     execute_wait(centiseconds = 0) {
+        if (this.fastForwarding) {
+            return;
+        }
         this.pauseParsing();
         setTimeout(() => this.resumeParsing(), centiseconds*10);
     }
@@ -531,7 +550,8 @@ class Parser {
         if (firstUnknownToken !== undefined) {
             this.raiseErrorEvent(Parser.errors.UNKNOWN_TOKEN_FOUND, [ firstUnknownToken.text ]);
         }
-        this.tokens = tokens;
+        // Comments are kept by the tokenizer for the block editor, but ignored during execution
+        this.tokens = tokens.filter(token => token.tokenType !== Tokenizer.tokenTypes.COMMENT);
         this.currentToken = {};
         this.currentTokenIndex = -1; // So when we get the first token, it will be 0, first index in an array.
         this.codeBlockStack = [];
@@ -539,9 +559,10 @@ class Parser {
         this.procedureCallStack = [];
         this.pauseParsingRequested = false;
         this.stopParsingRequested = false;
+        this.fastForwarding = false;
         this.steps = 0;
 
-        if (this.hasUnclosedCodeBlock(tokens)) {
+        if (this.hasUnclosedCodeBlock(this.tokens)) {
             this.raiseErrorEvent(Parser.errors.CODEBLOCK_EXPECTED_CLOSING_BRACKET, []);
             this.stopParsing();
         }
@@ -596,11 +617,30 @@ class Parser {
             this.raiseErrorEvent(Parser.errors.PROCEDURE_NOT_DEFINED, [ name ]);
         }
     }
-    parse(tokens) {
+    parse(tokens, fastForwardUntil = 0) {
         clearInterval(this.parsingLoop); // A new run replaces one that is still in progress
         this.initializeParsing(tokens);
 
         this.raiseStatusEvent(Parser.events.statusEvent.values.START_PARSING);
+
+        if (fastForwardUntil > 0) {
+            this.fastForwarding = true;
+            try {
+                while (
+                    !this.isEndOfScript() &&
+                    !this.stopParsingRequested &&
+                    (this.procedureCallStack.length > 0 || this.currentTokenIndex + 1 < fastForwardUntil)
+                ) {
+                    this.parsingStep();
+                }
+            } finally {
+                this.fastForwarding = false;
+            }
+            if (this.isEndOfScript() || this.stopParsingRequested) {
+                this.raiseStatusEvent(Parser.events.statusEvent.values.END_PARSING);
+                return;
+            }
+        }
 
         this.parsingLoop = setInterval(() => {
             this.raiseLogEvent("⌛️💓"); // heartbeat
@@ -1303,13 +1343,29 @@ class Interpreter {
     stop() {
         this.parser.stopParsing();
     }
-    run() {
+    run({ clearFirst = false, fastForwardUntil = 0, fastForwardToLastComment = null } = {}) {
         let script = this.editor.value;
         this.setStatusBar("");
         this.saveLatestScriptRun(script);
         this.turtle.resetPen();
+        if (clearFirst) {
+            this.turtle.execute_clearscreen();
+        }
         let tokens = this.tokenizer.tokenize(script);
-        this.parser.parse(tokens);
+        let skipUntil = fastForwardUntil;
+        if (fastForwardToLastComment !== null) {
+            let markerIndex = -1;
+            for (let i = tokens.length - 1; i >= 0; i--) {
+                if (tokens[i].tokenType === Tokenizer.tokenTypes.COMMENT && tokens[i].text === fastForwardToLastComment) {
+                    markerIndex = i;
+                    break;
+                }
+            }
+            if (markerIndex !== -1) {
+                skipUntil = tokens.slice(0, markerIndex).filter(token => token.tokenType !== Tokenizer.tokenTypes.COMMENT).length;
+            }
+        }
+        this.parser.parse(tokens, skipUntil);
     }
 }
 

@@ -568,5 +568,60 @@ function runParserTests(Tokenizer, Parser, i18n) {
         }
         return success;
     })());
+    tests.push(
+        assertScript(
+            "Semicolon comments are ignored anywhere in a script",
+            "English",
+            lines([
+                "; チャット1: 前に100歩進んで",
+                "fd 100 ; inline note",
+                "; チャット2: 右に90度回って",
+                "repeat 2 [",
+                "  ; inside repeat",
+                "  rt 90",
+                "]"
+            ]),
+            [
+                [Tokenizer.primitives.FORWARD, 100],
+                [Tokenizer.primitives.RIGHT, 90],
+                [Tokenizer.primitives.RIGHT, 90]
+            ]
+        )
+    );
+    tests.push((() => {
+        let testName = "Fast-forward executes prefix synchronously before animating the rest";
+        let tokenizer = new Tokenizer(i18n.English.primitiveAliases);
+        let script = lines([
+            "; チャット1: 前に100歩進んで",
+            "fd 100",
+            "wait 50",
+            "; チャット2: 右に90度回って",
+            "rt 90"
+        ]);
+        let tokens = tokenizer.tokenize(script);
+        let marker = tokens.findIndex(t => t.tokenType === Tokenizer.tokenTypes.COMMENT && t.text === "チャット2: 右に90度回って");
+        let skipUntil = tokens.slice(0, marker).filter(t => t.tokenType !== Tokenizer.tokenTypes.COMMENT).length;
+        let parser = new Parser();
+        let events = [];
+        parser.raiseEvent = (name, payload) => {
+            if (name === Parser.events.turtleDrawingEvent.name) events.push([payload.primitive, payload.arg]);
+        };
+        parser.parse(tokens, skipUntil);
+        // Right after parse() returns, only the prefix (fd 100) has run synchronously; rt 90 waits for the timer.
+        let prefixOk = events.length === 1 && events[0][0] === Tokenizer.primitives.FORWARD && events[0][1] === 100;
+        clearInterval(parser.parsingLoop);
+        // Stepping the rest should then run rt 90.
+        while (!parser.isEndOfScript() && !parser.stopParsingRequested) {
+            parser.parsingStep();
+        }
+        let restOk = events.length === 2 && events[1][0] === Tokenizer.primitives.RIGHT && events[1][1] === 90;
+        let success = prefixOk && restOk;
+        if (success) {
+            testPassed(testName);
+        } else {
+            testFailed(`${testName}: got ${JSON.stringify(events)}`);
+        }
+        return success;
+    })());
     return tests.every(test => test);
 }
