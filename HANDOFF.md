@@ -135,6 +135,8 @@ Scratch Blocks 2.x は Blockly 12 を同梱した単一の ESM（`dist/main.mjs`
   - 変更イベントのたびに `syncProcedureCalls()` で定義に合わせます。
   - 定義名を変えたときは、`BLOCK_CHANGE` イベントから呼び出し側の名前も変えます。
 - **非表示中の `scrollToStart()` は効かない**: Blockly が寸法を測れないため、表示してから呼びます。
+- **日本語ロケールで既定の右クリックメニューが落ちる**: `ScratchMsgs.setLocale('ja')` には `COLLAPSE_BLOCK` / `EXPAND_BLOCK` / `COLLAPSE_ALL` / `EXPAND_ALL` が定義されていないため、既定の `blockCollapseExpand`・`collapseWorkspace`・`expandWorkspace` が `undefined` を返して `showContextMenu()` が `TypeError` で落ちます。`setupContextMenu()` でこれらを外し、日本語の分割・外す・複製（単体／ここから下）・削除（単体／ここから下）を登録しています。複製は `SB.serialization.blocks.append(state, ws, { recordUndo: true })` で Undo に対応させています。
+- **ホイール操作**: `move: { scrollbars: true, drag: true, wheel: true }` と `zoom: { controls: true, wheel: true, pinch: true }` を両方指定することで、通常のホイール／トラックパッドはスクロール、`Ctrl`/`⌘`＋ホイールとピンチはズームになります。
 - **商標**: Scratch の名称・ロゴは Scratch Foundation の商標です。UI では「ブロック」とだけ表記し、「Scratch」を宣伝的に使わないこと。
 
 ## AI Chat（WebLLM `@mlc-ai/web-llm@0.2.85`）

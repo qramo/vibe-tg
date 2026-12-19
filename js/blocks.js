@@ -20,7 +20,7 @@ const VIEWS = {
 
 const HELP_TEXT = {
   chat: '描きたい絵を日本語で伝えると、AIがLOGOのコードを書いて実行します。モデル（ブラウザー内・ローカルサーバー・API）や指示文は「設定」で変えられます。',
-  blocks: '左のパレットからブロックをドラッグし、「旗が押されたとき」の下につなげます。定義ブロックで自分の命令も作れます。',
+  blocks: '左のパレットからブロックをドラッグして並べます。ブロックを右クリックすると分割・外す・複製・削除ができ、ホイールでスクロール、Ctrl/⌘+Z で取り消しできます。',
   text: 'コマンドは言語欄で選んだ英語・スペイン語・日本語で書きます。例を選ぶとコードを読み込めます。'
 };
 
@@ -302,6 +302,174 @@ function createTheme() {
       scrollbarColour: '#CECDCE',
       insertionMarkerColour: '#000000',
       insertionMarkerOpacity: 0.2
+    }
+  });
+}
+
+// ---------- Context menu ----------
+
+function duplicateBlock(block, includeNext) {
+  const ws = block.workspace;
+  const pos = block.getRelativeToSurfaceXY();
+  const state = SB.serialization.blocks.save(block, {
+    addCoordinates: false,
+    addNextBlocks: includeNext,
+    saveIds: false
+  });
+  if (!state) return null;
+  state.x = Math.round(pos.x + 36);
+  state.y = Math.round(pos.y + 24);
+  SB.Events.setGroup(true);
+  try {
+    return SB.serialization.blocks.append(state, ws, { recordUndo: true });
+  } finally {
+    SB.Events.setGroup(false);
+  }
+}
+
+function isEditableBlock(block) {
+  return Boolean(block) && !block.isInFlyout && !block.isShadow();
+}
+
+/**
+ * Replaces Scratch Blocks' default block menu items (some of which crash in Japanese because collapse messages are
+ * missing from ScratchMsgs) with Japanese split, extract, duplicate and delete actions.
+ */
+function setupContextMenu() {
+  const registry = SB.ContextMenuRegistry.registry;
+  const ScopeType = SB.ContextMenuRegistry.ScopeType;
+
+  // Remove items with missing Japanese strings (which threw on right-click) and items replaced below.
+  [
+    'blockCollapseExpand',
+    'collapseWorkspace',
+    'expandWorkspace',
+    'blockComment',
+    'commentCreate',
+    'blockHelp',
+    'blockDuplicate',
+    'blockDelete'
+  ].forEach(id => {
+    if (registry.getItem(id)) registry.unregister(id);
+  });
+
+  const register = item => {
+    if (registry.getItem(item.id)) registry.unregister(item.id);
+    registry.register(item);
+  };
+
+  register({
+    id: 'vibe_split_below',
+    scopeType: ScopeType.BLOCK,
+    weight: 1,
+    displayText: () => 'ここから下で分割',
+    preconditionFn: ({ block }) => (
+      isEditableBlock(block) && block.isMovable() &&
+      Boolean(block.previousConnection?.isConnected()) && Boolean(block.nextConnection?.isConnected())
+        ? 'enabled'
+        : 'hidden'
+    ),
+    callback: ({ block }) => {
+      if (!block?.previousConnection?.isConnected()) return;
+      SB.Events.setGroup(true);
+      try {
+        block.previousConnection.disconnect();
+        block.moveBy(32, 24);
+      } finally {
+        SB.Events.setGroup(false);
+      }
+    }
+  });
+
+  register({
+    id: 'vibe_extract_single',
+    scopeType: ScopeType.BLOCK,
+    weight: 2,
+    displayText: () => 'このブロックだけ外す',
+    preconditionFn: ({ block }) => (
+      isEditableBlock(block) && block.isMovable() &&
+      Boolean(block.previousConnection || block.outputConnection) &&
+      (Boolean(block.previousConnection?.isConnected()) ||
+        Boolean(block.nextConnection?.isConnected()) ||
+        Boolean(block.outputConnection?.isConnected()))
+        ? 'enabled'
+        : 'hidden'
+    ),
+    callback: ({ block }) => {
+      if (!block) return;
+      SB.Events.setGroup(true);
+      try {
+        block.unplug(true);
+        block.moveBy(36, 16);
+      } finally {
+        SB.Events.setGroup(false);
+      }
+    }
+  });
+
+  register({
+    id: 'vibe_duplicate_single',
+    scopeType: ScopeType.BLOCK,
+    weight: 3,
+    displayText: ({ block }) => (block?.getNextBlock() ? 'このブロックだけ複製' : 'このブロックを複製'),
+    preconditionFn: ({ block }) => (
+      isEditableBlock(block) && block.isMovable() && block.isDuplicatable() ? 'enabled' : 'hidden'
+    ),
+    callback: ({ block }) => {
+      if (block) duplicateBlock(block, false);
+    }
+  });
+
+  register({
+    id: 'vibe_duplicate_stack',
+    scopeType: ScopeType.BLOCK,
+    weight: 4,
+    displayText: () => 'ここから下を複製',
+    preconditionFn: ({ block }) => (
+      isEditableBlock(block) && block.isMovable() && block.isDuplicatable() && Boolean(block.getNextBlock())
+        ? 'enabled'
+        : 'hidden'
+    ),
+    callback: ({ block }) => {
+      if (block) duplicateBlock(block, true);
+    }
+  });
+
+  register({
+    id: 'vibe_delete_single',
+    scopeType: ScopeType.BLOCK,
+    weight: 5,
+    displayText: ({ block }) => (block?.getNextBlock() ? 'このブロックだけ削除' : 'このブロックを削除'),
+    preconditionFn: ({ block }) => (
+      isEditableBlock(block) && block.isDeletable() ? 'enabled' : 'hidden'
+    ),
+    callback: ({ block }) => {
+      if (!block) return;
+      SB.Events.setGroup(true);
+      try {
+        block.dispose(true, true);
+      } finally {
+        SB.Events.setGroup(false);
+      }
+    }
+  });
+
+  register({
+    id: 'vibe_delete_stack',
+    scopeType: ScopeType.BLOCK,
+    weight: 6,
+    displayText: () => 'ここから下を削除',
+    preconditionFn: ({ block }) => (
+      isEditableBlock(block) && block.isDeletable() && Boolean(block.getNextBlock()) ? 'enabled' : 'hidden'
+    ),
+    callback: ({ block }) => {
+      if (!block) return;
+      SB.Events.setGroup(true);
+      try {
+        block.dispose(false, true);
+      } finally {
+        SB.Events.setGroup(false);
+      }
     }
   });
 }
@@ -989,13 +1157,15 @@ async function init() {
     SB = await import(SCRATCH_BLOCKS_URL);
     SB.ScratchMsgs.setLocale('ja');
     defineBlocks();
+    setupContextMenu();
     // The workspace must be visible while injecting so Blockly can measure it.
     showView('blocks');
     workspace = SB.inject(document.getElementById('blocks-workspace'), {
       toolbox: buildToolbox(),
       theme: createTheme(),
       media: SCRATCH_BLOCKS_MEDIA,
-      zoom: { controls: true, wheel: true, startScale: isNarrow ? 0.5 : 0.7 },
+      move: { scrollbars: true, drag: true, wheel: true },
+      zoom: { controls: true, wheel: true, pinch: true, startScale: isNarrow ? 0.5 : 0.7 },
       trashcan: false,
       sounds: false
     });
